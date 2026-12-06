@@ -51,6 +51,13 @@ from app.services.rag_chain import (
     stream_answer
 )
 
+from app.services.llm_chat_chain import stream_chat_answer
+from app.services.web_search_chain import (
+    build_standalone_search_query,
+    search_web,
+    stream_web_answer
+)
+
 
 app = FastAPI(
     title="Document Q&A Chatbot",
@@ -275,7 +282,7 @@ def get_conversations(document_id: str = None):
         raise HTTPException(404, "Document not found.")
 
     return {
-        "conversations": list_conversations(document_id)
+        "conversations": list_conversations(document_id, mode="documind")
     }
 
 
@@ -285,7 +292,7 @@ def get_conversation_details(conversation_id: str):
 
     conversation = get_conversation(conversation_id)
 
-    if not conversation:
+    if not conversation or conversation.get("mode", "documind") != "documind":
         raise HTTPException(404, "Conversation not found.")
 
     return {
@@ -297,6 +304,10 @@ def get_conversation_details(conversation_id: str):
 @app.delete("/api/conversations/{conversation_id}")
 def remove_conversation(conversation_id: str):
     """Delete one conversation and all its messages."""
+
+    conversation = get_conversation(conversation_id)
+    if not conversation or conversation.get("mode", "documind") != "documind":
+        raise HTTPException(404, "Conversation not found.")
 
     deleted = delete_conversation(conversation_id)
 
@@ -310,6 +321,243 @@ def remove_conversation(conversation_id: str):
 
 
 # --------------------------------------------------
+# STANDALONE LLM CHAT WORKSPACE
+# --------------------------------------------------
+
+
+@app.post("/api/llm/conversations")
+def create_llm_conversation():
+    """Create a conversation that is not associated with a PDF."""
+    return create_conversation(mode="llm_chat")
+
+
+@app.get("/api/llm/conversations")
+def get_llm_conversations():
+    """List only conversations created in the LLM Chat workspace."""
+    return {"conversations": list_conversations(mode="llm_chat")}
+
+
+@app.get("/api/llm/conversations/{conversation_id}")
+def get_llm_conversation_details(conversation_id: str):
+    """Return an LLM Chat conversation and its persisted messages."""
+    conversation = get_conversation(conversation_id)
+    if not conversation or conversation.get("mode") != "llm_chat":
+        raise HTTPException(404, "LLM Chat conversation not found.")
+
+    return {
+        "conversation": conversation,
+        "messages": get_messages(conversation_id)
+    }
+
+
+@app.delete("/api/llm/conversations/{conversation_id}")
+def delete_llm_conversation(conversation_id: str):
+    """Delete an LLM Chat conversation and its messages."""
+    conversation = get_conversation(conversation_id)
+    if not conversation or conversation.get("mode") != "llm_chat":
+        raise HTTPException(404, "LLM Chat conversation not found.")
+
+    delete_conversation(conversation_id)
+    return {
+        "message": "LLM Chat conversation deleted successfully.",
+        "conversation_id": conversation_id
+    }
+
+
+@app.post("/api/llm/chat/stream")
+async def stream_llm_chat(request: ChatStreamRequest):
+    """Stream a normal Ollama chat response and persist both sides of the turn."""
+    conversation = get_conversation(request.conversation_id)
+    if not conversation or conversation.get("mode") != "llm_chat":
+        raise HTTPException(404, "LLM Chat conversation not found.")
+
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(400, "Question cannot be empty.")
+
+    # Load prior turns before saving this question so the current question is
+    # supplied separately to the prompt and is not duplicated in history.
+    previous_messages = get_messages(request.conversation_id)
+    add_message(
+        conversation_id=request.conversation_id,
+        role="user",
+        content=question
+    )
+
+    if not previous_messages:
+        update_conversation_title(request.conversation_id, question)
+
+    async def event_generator():
+        answer_parts = []
+        try:
+            async for token in stream_chat_answer(question, previous_messages):
+                answer_parts.append(token)
+                yield (
+                    "data: " + json.dumps({"type": "token", "content": token})
+                    + "\n\n"
+                )
+
+            complete_answer = "".join(answer_parts)
+            assistant_message = add_message(
+                conversation_id=request.conversation_id,
+                role="assistant",
+                content=complete_answer,
+                sources=[]
+            )
+            yield (
+                "data: " + json.dumps({
+                    "type": "done",
+                    "message_id": assistant_message["id"]
+                }) + "\n\n"
+            )
+
+        except Exception as error:
+            print("LLM Chat streaming error:", str(error))
+            yield (
+                "data: " + json.dumps({
+                    "type": "error",
+                    "message": "Unable to generate a response. Check that Ollama is running and the configured model is available."
+                }) + "\n\n"
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
+
+# --------------------------------------------------
+# WEB SEARCH WORKSPACE
+# --------------------------------------------------
+
+
+@app.post("/api/web-search/conversations")
+def create_web_search_conversation():
+    """Create a conversation dedicated to web research."""
+    return create_conversation(mode="web_search")
+
+
+@app.get("/api/web-search/conversations")
+def get_web_search_conversations():
+    """List only conversations created in the Web Search workspace."""
+    return {"conversations": list_conversations(mode="web_search")}
+
+
+@app.get("/api/web-search/conversations/{conversation_id}")
+def get_web_search_conversation_details(conversation_id: str):
+    conversation = get_conversation(conversation_id)
+    if not conversation or conversation.get("mode") != "web_search":
+        raise HTTPException(404, "Web Search conversation not found.")
+    return {
+        "conversation": conversation,
+        "messages": get_messages(conversation_id)
+    }
+
+
+@app.delete("/api/web-search/conversations/{conversation_id}")
+def delete_web_search_conversation(conversation_id: str):
+    conversation = get_conversation(conversation_id)
+    if not conversation or conversation.get("mode") != "web_search":
+        raise HTTPException(404, "Web Search conversation not found.")
+    delete_conversation(conversation_id)
+    return {
+        "message": "Web Search conversation deleted successfully.",
+        "conversation_id": conversation_id
+    }
+
+
+@app.post("/api/web-search/chat/stream")
+async def stream_web_search_chat(request: ChatStreamRequest):
+    """Search Tavily, stream an Ollama synthesis, and persist sources + messages."""
+    conversation = get_conversation(request.conversation_id)
+    if not conversation or conversation.get("mode") != "web_search":
+        raise HTTPException(404, "Web Search conversation not found.")
+
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(400, "Question cannot be empty.")
+
+    previous_messages = get_messages(request.conversation_id)
+    add_message(
+        conversation_id=request.conversation_id,
+        role="user",
+        content=question
+    )
+
+    if not previous_messages:
+        update_conversation_title(request.conversation_id, question)
+
+    async def event_generator():
+        answer_parts = []
+        try:
+            # Resolve follow-up references (for example, "those features")
+            # before searching so Tavily receives a standalone query.
+            search_query = await run_in_threadpool(
+                build_standalone_search_query,
+                question,
+                previous_messages
+            )
+
+            # Tavily is a synchronous network call, so keep it off the event loop.
+            sources = await run_in_threadpool(search_web, search_query)
+
+            # Send sources first so the frontend can show them alongside the answer.
+            yield (
+                "data: " + json.dumps({"type": "sources", "sources": sources})
+                + "\n\n"
+            )
+
+            async for token in stream_web_answer(question, previous_messages, sources):
+                answer_parts.append(token)
+                yield (
+                    "data: " + json.dumps({"type": "token", "content": token})
+                    + "\n\n"
+                )
+
+            complete_answer = "".join(answer_parts)
+            assistant_message = add_message(
+                conversation_id=request.conversation_id,
+                role="assistant",
+                content=complete_answer,
+                sources=sources
+            )
+            yield (
+                "data: " + json.dumps({
+                    "type": "done",
+                    "sources": sources,
+                    "message_id": assistant_message["id"]
+                }) + "\n\n"
+            )
+
+        except Exception as error:
+            print("Web Search error:", str(error))
+            message = str(error)
+            if "TAVILY_API_KEY" in message:
+                user_message = message
+            else:
+                user_message = "Web search or answer generation failed. Check your Tavily API key, internet connection, and Ollama status."
+            yield (
+                "data: " + json.dumps({"type": "error", "message": user_message})
+                + "\n\n"
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
+
+# --------------------------------------------------
 # STREAMING CHAT API
 # --------------------------------------------------
 
@@ -320,7 +568,7 @@ async def stream_chat(request: ChatStreamRequest):
 
     conversation = get_conversation(request.conversation_id)
 
-    if not conversation:
+    if not conversation or conversation.get("mode", "documind") != "documind":
         raise HTTPException(404, "Conversation not found.")
 
     document_id = conversation["document_id"]

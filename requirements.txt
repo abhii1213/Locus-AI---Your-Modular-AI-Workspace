@@ -10,3 +10,4 @@ chromadb
 pypdf
 python-dotenv
 langchain-text-splitters
+langchain-tavily
